@@ -1,0 +1,970 @@
+library(data.table)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(vcfR)
+library(TwoSampleMR)
+library(openxlsx)
+library(tidyverse)
+library(flextable)
+library(officer)
+library(forestploter)
+library(grid)
+library(gridExtra)
+library(ggplot2)
+
+# Outcome
+vcf <- read.vcfR("ieu-b-4957.vcf.gz")
+vcf_fix <- as.data.frame(vcf@fix) %>%
+  dplyr::select(CHROM, POS, ID, REF, ALT)
+beta_vals <- extract.gt(vcf, element = "ES", as.numeric = TRUE)
+se_vals   <- extract.gt(vcf, element = "SE", as.numeric = TRUE)
+lp_vals   <- extract.gt(vcf, element = "LP", as.numeric = TRUE)
+af_vals   <- extract.gt(vcf, element = "AF", as.numeric = TRUE)
+mm_outcome_data <- vcf_fix %>%
+  mutate(
+    beta_outcome = as.numeric(beta_vals),
+    se_outcome   = as.numeric(se_vals),
+    pval_outcome = 10^(-as.numeric(lp_vals)),
+    eaf_outcome  = as.numeric(af_vals)
+  )
+
+
+# # Exposure
+# Sys.setenv(OPENGWAS_JWT = "")
+# shin_ids <- paste0("met-a-", 303:754)
+# batch_size <- 1
+# n_batches <- ceiling(length(shin_ids) / batch_size)
+# all_exp_list <- list()
+# options(timeout = 600)
+# for (i in 1:n_batches) {
+#   start_idx <- (i - 1) * batch_size + 1
+#   end_idx <- min(i * batch_size, length(shin_ids))
+#   message(sprintf("Processing %d/%d : %d to %d", i, n_batches, start_idx, end_idx))
+#   tryCatch({
+#     temp_dat <- extract_instruments(
+#       outcomes = shin_ids[start_idx:end_idx],
+#       p1 = 1e-5,
+#       clump = TRUE
+#     )
+#     if (!is.null(temp_dat) && nrow(temp_dat) > 0) {
+#       all_exp_list[[i]] <- temp_dat
+#       message(paste("--- Get SNP:", nrow(temp_dat)))
+#     } else {
+#       message("--- No data")
+#     }
+#   }, error = function(e) {
+#     message(paste("--- Failed:", e$message))
+#   })
+#   Sys.sleep(2)
+# }
+# exp_dat <- bind_rows(all_exp_list)
+# message("Final SNP Count：", nrow(exp_dat))
+# message("Final Meta Count：", length(unique(exp_dat$exposure)))
+# #write.csv(exp_dat, "EXP_Data.csv", row.names = FALSE)
+
+
+
+# Harmonization
+exp_dat <- read.csv("EXP_Data.csv")
+out_dat <- format_data(
+  mm_outcome_data,
+  type = "outcome",
+  snps = exp_dat$SNP,
+  snp_col = "ID",
+  beta_col = "beta_outcome",
+  se_col = "se_outcome",
+  eaf_col = "eaf_outcome",
+  effect_allele_col = "ALT",
+  other_allele_col = "REF",
+  pval_col = "pval_outcome"
+)
+out_dat$outcome <- "Multiple Myeloma"
+out_dat$id.outcome <- "ieu-b-4957"
+dat <- harmonise_data(
+  exposure_dat = exp_dat, 
+  outcome_dat = out_dat, 
+  action = 2
+)
+message("Final SNP Count：", nrow(dat))
+message("Final Meta Count：", length(unique(dat$exposure)))
+
+
+
+# F-statistics
+exp_dat <- exp_dat %>%
+  mutate(
+    f_stat = (beta.exposure / se.exposure)^2,
+    f_stat = ifelse(is.infinite(f_stat) | is.na(f_stat), NA, f_stat)
+  )
+f_stats <- exp_dat$`f_stat`[!is.na(exp_dat$`f_stat`)]
+f_summary <- data.frame(
+  F_stat_mean = mean(f_stats),
+  F_stat_min = min(f_stats),
+  F_stat_max = max(f_stats)
+)
+print(f_summary)
+
+
+
+# MR Analyse
+res <- mr(dat, method_list = c("mr_ivw", "mr_egger_regression", "mr_weighted_median"))
+res_or <- generate_odds_ratios(res)
+res_or <- res_or %>%
+  group_by(method) %>%
+  mutate(fdr = p.adjust(pval, method = "fdr")) %>%
+  ungroup()
+sig_results <- res_or %>%
+  filter(method == "Inverse variance weighted" & pval < 0.05)
+message("Significant Exposure Count：", nrow(sig_results))
+sig_dat <- dat %>% filter(exposure %in% sig_results$exposure)
+ha <- mr_heterogeneity(sig_dat)
+pa <- mr_pleiotropy_test(sig_dat)
+
+
+
+
+
+df_nsnp <- sig_dat %>%
+  group_by(exposure) %>%
+  summarise(nSNP = n())
+df_hetero_p <- ha %>%
+  select(exposure, method, Q_pval) %>%
+  mutate(method_type = case_when(
+    grepl("Inverse variance weighted", method) ~ "P_IVW_Het",
+    grepl("Egger", method) ~ "P_Egger_Het",
+    TRUE ~ NA_character_
+  )) %>%
+  filter(!is.na(method_type)) %>%
+  pivot_wider(id_cols = exposure, names_from = method_type, values_from = Q_pval)
+df_pleio <- pa %>%
+  select(exposure, egger_intercept, pval) %>%
+  rename(Egger_int = egger_intercept, P_pleio = pval)
+table1_data <- res_or %>%
+  filter(method == "Inverse variance weighted" & pval < 0.05) %>%
+  left_join(df_nsnp, by = "exposure") %>%
+  left_join(df_hetero_p, by = "exposure") %>%
+  left_join(df_pleio, by = "exposure") %>%
+  mutate(exposure = gsub(" \\|\\|.*", "", exposure)) %>%
+  select(exposure, nSNP, P_IVW_Het, P_Egger_Het, Egger_int, P_pleio) %>%
+  mutate(
+    across(starts_with("P_"), ~ ifelse(is.na(.) | . == "", "-", sprintf("%.4f", as.numeric(.)))),
+    Egger_int = ifelse(is.na(Egger_int) | Egger_int == "", "-", sprintf("%.4f", as.numeric(Egger_int)))
+  )
+ft <- flextable(table1_data) %>%
+  set_header_labels(
+    exposure = "Metabolite",
+    nSNP = "nSNP",
+    P_IVW_Het = "IVW",
+    P_Egger_Het = "MR Egger",
+    Egger_int = "Egger intercept",
+    P_pleio = "P"
+  ) %>%
+  add_header_row(
+    values = c("Metabolite", "nSNP", "Cochran’s Q test (P-value)",
+               "Cochran’s Q test (P-value)", "MR-Egger intercept", "MR-Egger intercept"),
+    top = TRUE
+  ) %>%
+  merge_at(i = 1, j = 1, part = "header") %>%
+  merge_at(i = 1, j = 2, part = "header") %>%
+  merge_h(part = "header") %>%
+  autofit() %>%
+  theme_booktabs() %>%
+  font(fontname = "Times New Roman", part = "all") %>%
+  fontsize(size = 10, part = "all") %>%
+  set_caption("Table 1. MR analysis of causal effects of significant Blood Metabolites on Multiple Myeloma risk.")
+print(read_docx() %>% body_add_flextable(ft), target = "Table_1.docx")
+
+
+
+
+
+# Forest Plot
+dat$beta.outcome <- dat$beta.outcome * 100
+dat$se.outcome <- dat$se.outcome * 100
+res <- mr(dat, method_list = c("mr_ivw", "mr_egger_regression", "mr_weighted_median"))
+res_or <- generate_odds_ratios(res)
+res_or <- res_or %>%
+  group_by(method) %>%
+  mutate(fdr = p.adjust(pval, method = "fdr")) %>%
+  ungroup()
+metabolite_categories <- tribble(
+  ~exposure, ~category,
+  "Isoleucine", "Amino Acids",
+  "Lysine", "Amino Acids",
+  "Methionine", "Amino Acids",
+  "3-methyl-2-oxovalerate", "Amino Acid Metabolites",
+  "Dimethylarginine (SDMA + ADMA)", "Amino Acid Metabolites",
+  "Trans-4-hydroxyproline", "Amino Acid Metabolites",
+  "N-acetylthreonine", "Amino Acid Metabolites",
+  "Dihomo-linoleate (20:2n6)", "Lipids",
+  "10-heptadecenoate (17:1n7)", "Lipids",
+  "1-docosahexaenoylglycerophosphocholine*", "Lipids",
+  "1-oleoylglycerophosphocholine", "Lipids",
+  "Glutaroyl carnitine", "Lipids",
+  "1,6-anhydroglucose", "Carbohydrates",
+  "Scyllo-inositol", "Carbohydrates",
+  "X-08988", "Unknown Metabolites",
+  "X-01911", "Unknown Metabolites",
+  "X-12038", "Unknown Metabolites",
+  "X-12734", "Unknown Metabolites",
+  "X-12847", "Unknown Metabolites",
+  "X-13069", "Unknown Metabolites",
+  "X-14056", "Unknown Metabolites"
+)
+plot_df <- res_or %>%
+  filter(method == "Inverse variance weighted" & pval < 0.05) %>%
+  arrange(pval) %>%
+  mutate(
+    exposure = gsub(" \\|\\|.*", "", exposure),
+    OR_str = sprintf("%.2f (%.2f-%.2f)", or, or_lci95, or_uci95),
+    P_str = if_else(pval < 0.001, "< 0.001", sprintf("%.3f", pval)),
+    b_str = sprintf("%.3f", b),
+    fdr = sprintf("%.3f", fdr),
+    nSNP = as.character(nsnp),
+    ` ` = paste(rep(" ", 20), collapse = " ")
+  ) %>%
+  left_join(metabolite_categories, by = "exposure")
+create_table_with_categories <- function(df) {
+  if (!"category" %in% names(df)) {
+    stop("Dataframe must have 'category' column")
+  }
+  categories <- sort(unique(df$category))
+  result_list <- list()
+  for (cat in categories) {
+    cat_data <- df %>%
+      filter(category == cat) %>%
+      arrange(pval) %>%
+      mutate(is_category = FALSE)
+    category_row <- cat_data[1, ] %>%
+      mutate(
+        exposure = cat,
+        ` ` = "",
+        nSNP = NA,
+        b_str = "",
+        OR_str = "",
+        P_str = "",
+        fdr = "",
+        or = NA,
+        or_lci95 = NA,
+        or_uci95 = NA,
+        pval = NA,
+        is_category = TRUE
+      )
+    result_list[[cat]] <- bind_rows(category_row, cat_data)
+  }
+  bind_rows(result_list)
+}
+plot_df_with_cat <- create_table_with_categories(plot_df)
+fig2_table <- plot_df_with_cat %>%
+  select(exposure, ` `, nSNP, b_str, OR_str, P_str, fdr)
+category_rows <- which(plot_df_with_cat$is_category)
+fig2_table[category_rows, "nSNP"] <- ""
+colnames(fig2_table) <- c("Metabolite", " ", "nSNP", "Beta", "OR (95% CI)", "P-value", "FDR")
+or_data <- plot_df_with_cat %>% select(or, or_lci95, or_uci95)
+x_min <- min(plot_df$or_lci95, na.rm = TRUE) * 0.95
+x_max <- max(plot_df$or_uci95, na.rm = TRUE) * 1.05
+p <- forest(
+  data = fig2_table,
+  est = or_data$or,
+  lower = or_data$or_lci95,
+  upper = or_data$or_uci95,
+  ci_column = 2,
+  ref_line = 1,
+  xlim = c(x_min, x_max),
+  ticks_at = c(0.2, 1, 5.45),
+  x_trans = "log",
+  theme = forest_theme(
+    base_size = 10,
+    base_family = "serif",
+    ci_pch = 15,
+    ci_col = "darkred",
+    refline_col = "red",
+    refline_lty = "dashed",
+    core = list(
+      fg_params = list(hjust = 0.5, x = 0.5)
+    ),
+    colhead = list(
+      fg_params = list(hjust = 0.5, x = 0.5)
+    )
+  )
+)
+category_rows <- which(plot_df_with_cat$is_category)
+for (row in category_rows) {
+  p <- edit_plot(p,
+                 row = row,
+                 col = 1,
+                 which = "text",
+                 gp = gpar(fontface = "bold", fontsize = 10, fontfamily = "serif"))
+   p <- edit_plot(p,
+                 row = row,
+                 which = "background",
+                 gp = gpar(fill = "lightgray"))
+}
+p <- add_border(p,
+                row = 1,
+                part = "header",
+                where = "bottom",
+                gp = gpar(col = "black", lwd = 1.5))
+pdf("Figure_2x.pdf", width = 8, height = 7)
+plot(p)
+grid.text("Multiple Myeloma",
+          x = 0.46, y = 0.945,
+          gp = gpar(fontface = "bold", fontsize = 12, fontfamily = "serif"))
+grid.lines(x = c(0.039, 0.961), y = c(0.965, 0.965),
+           gp = gpar(col = "black", lwd = 1.5))
+grid.text("Protective", x = 0.42, y = 0.066, gp = gpar(fontsize = 8, fontface = "italic"))
+grid.text("Risk", x = 0.52, y = 0.066, gp = gpar(fontsize = 8, fontface = "italic"))
+dev.off()
+
+
+
+
+
+
+# Scatter plots, Funnel plots, LOO plots
+sig_results <- sig_results %>% mutate(exposure = gsub(" \\|\\|.*", "", exposure))
+sig_exposures <- unique(sig_results$exposure)
+output_dir <- "MR_Figures"
+dat <- dat %>% mutate(exposure = gsub(" \\|\\|.*", "", exposure))
+res <- res %>% mutate(exposure = gsub(" \\|\\|.*", "", exposure))
+for (exp_name in sig_exposures) {
+  message(paste("Processing:", exp_name, "..."))
+  safe_name <- gsub("[^[:alnum:]-]", "_", exp_name)
+  dat_sub <- dat %>% filter(exposure == exp_name)
+  res_sub <- res %>% filter(exposure == exp_name)
+  
+  # Scatter Plot
+  p1_list <- mr_scatter_plot(res_sub, dat_sub)
+  p1 <- p1_list[[1]] +
+    theme_bw() +
+    ggtitle(paste0("Scatter: ", exp_name)) +
+    scale_color_manual(values = c("#FF0000", "#00AA00", "#0000FF")) +
+    theme(text = element_text(family = "serif"), legend.position = "top")
+  ggsave(filename = file.path(output_dir, paste0("Scatter_", safe_name, ".pdf")),
+          plot = p1, width = 7, height = 7)
+  
+  # Funnel Plot
+  res_single <- mr_singlesnp(dat_sub)
+  p2_list <- mr_funnel_plot(res_single)
+  p2 <- p2_list[[1]] +
+    theme_bw() +
+    scale_color_manual(values = c("Inverse variance weighted" = "#FF0000", 
+                                  "MR Egger" = "#00AA00")) + 
+    labs(
+      x = paste0("SNP effect on Multiple Myeloma"), 
+      y = "Precision (1 / Standard Error)",
+      color = "MR Method"
+    ) +
+    ggtitle(paste0("Funnel Plot: ", exp_name)) +
+    theme(
+      text = element_text(family = "serif"), 
+      legend.position = "top",
+      axis.title = element_text(size = 11)
+    )
+  ggsave(filename = file.path(output_dir, paste0("Funnel_", safe_name, ".pdf")),
+         plot = p2, width = 7, height = 7)
+
+  # Leave-one-out Plot
+  res_loo <- mr_leaveoneout(dat_sub)
+  p3_list <- mr_leaveoneout_plot(res_loo)
+  p3 <- p3_list[[1]] +
+    theme_bw() +
+    ggtitle(paste0("LOO: ", exp_name)) +
+    theme(text = element_text(family = "serif"), panel.grid = element_line(size = 0.3))
+  ggsave(filename = file.path(output_dir, paste0("LOO_", safe_name, ".pdf")),
+         plot = p3, width = 14, height = 7)
+}
+
+
+
+
+
+# Reverse MR Analyse
+rev_exp_raw <- read.csv("REXP_Data.csv")
+rev_exp_dat <- format_data(
+  rev_exp_raw,
+  type = "exposure",
+  snp_col = "SNP",
+  beta_col = "beta.exposure",
+  se_col = "se.exposure",
+  eaf_col = "eaf.exposure",
+  effect_allele_col = "effect_allele.exposure",
+  other_allele_col = "other_allele.exposure",
+  pval_col = "pval.exposure",
+  chr_col = "chr.exposure",
+  pos_col = "pos.exposure"
+)
+rev_exp_dat$exposure <- "Multiple Myeloma"
+rev_exp_dat$id.exposure <- "ieu-b-4957"
+rev_exp_dat$samplesize.exposure <- 372617
+rev_exp_dat$ncase.exposure <- 601
+rev_exp_dat$ncontrol.exposure <- 372016
+rev_exp_dat$prevalence.exposure <- 601/372617
+meta_info <- data.frame(
+  id = c("met-a-323", "met-a-326", "met-a-327", "met-a-383", "met-a-395", "met-a-422",
+         "met-a-435", "met-a-465", "met-a-472", "met-a-507", "met-a-566", "met-a-603",
+         "met-a-617", "met-a-621", "met-a-625", "met-a-648", "met-a-666", "met-a-673",
+         "met-a-699", "met-a-715", "met-a-739"),
+  name = c("Isoleucine", "Lysine", "Methionine", "3-methyl-2-oxovalerate", "Dihomo-linoleate (20:2n6)",
+           "1,6-anhydroglucose", "X-08988", "Trans-4-hydroxyproline", "Scyllo-inositol",
+           "X-01911", "X-12038", "1-docosahexaenoylglycerophosphocholine*", "N-acetylthreonine",
+           "1-oleoylglycerophosphocholine", "10-heptadecenoate (17:1n7)", "X-12734", "X-12847",
+           "X-13069", "Glutaroyl carnitine", "X-14056", "Dimethylarginine (SDMA + ADMA)")
+)
+vcf_files <- list.files(pattern = "^met-a-.*\\.vcf\\.gz$", full.names = FALSE)
+mr_results_list <- list()
+steiger_results_list <- list()
+for (vcf_file in vcf_files) {
+  current_id <- gsub(".vcf.gz", "", vcf_file)
+  current_name <- meta_info$name[meta_info$id == current_id]
+  if(length(current_name) == 0) current_name <- current_id
+  message(paste0("Processing: ", current_id))
+  tryCatch({
+    vcf <- read.vcfR(vcf_file, verbose = FALSE)
+    ss_vals <- extract.gt(vcf, element = "SS", as.numeric = TRUE)
+    current_ss <- as.numeric(max(ss_vals, na.rm = TRUE))
+    outcome_raw <- as.data.frame(vcf@fix) %>%
+      select(ID, REF, ALT) %>%
+      mutate(
+        beta = as.numeric(extract.gt(vcf, element = "ES")),
+        se = as.numeric(extract.gt(vcf, element = "SE")),
+        pval = 10^(-as.numeric(extract.gt(vcf, element = "LP"))),
+        eaf = as.numeric(extract.gt(vcf, element = "AF"))
+      ) %>%
+      filter(ID %in% rev_exp_dat$SNP)
+    out_dat <- format_data(
+      outcome_raw, type = "outcome", snps = rev_exp_dat$SNP,
+      snp_col = "ID", beta_col = "beta", se_col = "se",
+      eaf_col = "eaf", effect_allele_col = "ALT",
+      other_allele_col = "REF", pval_col = "pval"
+    )
+    out_dat$outcome <- current_name
+    out_dat$id.outcome <- current_id
+    out_dat$samplesize.outcome <- current_ss
+    dat <- harmonise_data(exposure_dat = rev_exp_dat, outcome_dat = out_dat, action = 2)
+    dat$r.exposure <- get_r_from_lor(
+      lor = dat$beta.exposure,
+      af = dat$eaf.exposure,
+      ncase = dat$ncase.exposure,
+      ncontrol = dat$ncontrol.exposure,
+      prevalence = dat$prevalence.exposure
+    )
+    dat$r.outcome <- abs(get_r_from_pn(
+      p = dat$pval.outcome,
+      n = dat$samplesize.outcome
+    ))
+    res <- mr(dat, method_list = "mr_ivw")
+    st <- directionality_test(dat)
+    if (nrow(res) > 0) {
+      mr_results_list[[current_id]] <- res
+      steiger_results_list[[current_id]] <- st
+    }
+  })
+}
+all_mr_res <- bind_rows(mr_results_list)
+all_steiger_res <- bind_rows(steiger_results_list)
+
+
+
+
+# Table S1
+# table_s1_data <- all_mr_res %>%
+#   left_join(all_steiger_res %>% select(id.outcome, correct_causal_direction, steiger_pval), 
+#             by = "id.outcome") %>%
+#   mutate(exposure = "Multiple Myeloma") %>%
+#   rename(Metabolite = outcome) %>%
+#   mutate(
+#     Beta = sprintf("%.4f", as.numeric(b)),
+#     P_IVW = sprintf("%.4f", as.numeric(pval)),
+#     Direction = ifelse(correct_causal_direction, "TRUE", "FALSE"),
+#     P_Steiger = sprintf("%.4f", as.numeric(steiger_pval))
+#   ) %>%
+#   select(Metabolite, Beta, P_IVW, Direction, P_Steiger)
+# ft_s1 <- flextable(table_s1_data) %>% 
+#   set_header_labels(
+#     Metabolite = "Metabolite",
+#     Beta = "Beta", 
+#     P_IVW = "P-value", 
+#     Direction = "Correct Direction", 
+#     P_Steiger = "P-value"
+#   ) %>% 
+#   add_header_row(
+#     values = c("Metabolite", "Inverse variance weighted", "Inverse variance weighted", 
+#                "Steiger directionality test", "Steiger directionality test"), 
+#     top = TRUE
+#   ) %>% 
+#   merge_at(i = 1, j = 1, part = "header") %>% 
+#   merge_h(part = "header") %>% 
+#   autofit() %>% 
+#   theme_booktabs() %>% 
+#   font(fontname = "Times New Roman", part = "all") %>% 
+#   fontsize(size = 10, part = "all") %>% 
+#   set_caption("Table S1. Reverse MR analysis of causal effects of Multiple Myeloma on 21 significant Scrum Metabolites.")
+# print(read_docx() %>% body_add_flextable(ft_s1), target = "Table_S1.docx")
+
+
+
+# Metabolic Pathway Plot
+data <- read.csv("pathway_results.csv", row.names = 1) 
+data$Pathway <- rownames(data)
+data <- data %>%
+  arrange(`X.log10.p.`) %>%
+  mutate(Pathway = factor(Pathway, levels = Pathway))
+p <- ggplot(data, aes(x = `X.log10.p.`, y = Pathway)) +
+  geom_point(aes(size = Impact, color = Raw.p)) +
+  scale_color_gradient(low = "darkred", high = "lightpink") +
+  scale_size_continuous(range = c(4, 10)) +
+  theme_bw() +
+  labs(
+    title = "KEGG Pathway Analysis of Causal Metabolites",
+    x = expression(-log[10](P-value)),
+    y = "",
+    color = "P-value",
+    size = "Pathway Impact"
+  ) +
+  theme(
+    text = element_text(family = "serif"),
+    axis.text = element_text(size = 10, color = "black"),
+    axis.title = element_text(size = 12, face = "bold"),
+    plot.title = element_text(hjust = 0.5, size = 15, face = "bold"),
+    legend.position = "right"
+  )
+ggsave("Figure_4.pdf", width = 8, height = 6)
+
+
+
+
+# Table 2
+raw_data <- read.csv("pathway_results.csv", stringsAsFactors = FALSE)
+colnames(raw_data)[1] <- "Pathway"
+table_data <- raw_data %>%
+  mutate(
+    P_value = sprintf("%.4f", Raw.p),
+    FDR_val = sprintf("%.4f", FDR),
+    Expected_val = sprintf("%.4f", Expected),
+    Impact_val = sprintf("%.4f", Impact)
+  ) %>%
+  select(Pathway, Total, Expected_val, Hits, P_value, FDR_val, Impact_val)
+ft_pathway <- flextable(table_data) %>%
+  set_header_labels(
+    Pathway = "Pathway",
+    Total = "Total",
+    Expected_val = "Expected",
+    Hits = "Hits",
+    P_value = "P-value",
+    FDR_val = "FDR",
+    Impact_val = "Impact"
+  ) %>%
+  autofit() %>%
+  theme_booktabs() %>%
+  align(align = "center", part = "all") %>%
+  align(j = 1, align = "left", part = "all") %>%
+  font(fontname = "Times New Roman", part = "all") %>%
+  fontsize(size = 10, part = "all") %>%
+  set_caption("Table 2. Metabolic pathway enrichment analysis results for the 21 candidate causal metabolites in relation to Multiple Myeloma.")
+doc <- read_docx() %>%
+  body_add_flextable(ft_pathway)
+print(doc, target = "Table_2.docx")
+
+
+
+
+
+
+library(DESeq2)
+library(ggplot2)
+library(pheatmap)
+library(dplyr)
+library(ggrepel)
+library(org.Hs.eg.db)
+library(grid)
+library(stringr)
+library(VennDiagram)
+library(clusterProfiler)
+
+
+# DEG Analysis
+counts_data <- read.table("GSE153380_Raw_counts_in_57992_quantified_genes.tsv.gz", 
+                          header = TRUE, row.names = 1, check.names = FALSE)
+geo_lines <- readLines("GSE153380_series_matrix.txt.gz")
+sample_titles <- gsub("\"", "", unlist(strsplit(grep("!Sample_title", geo_lines, value = TRUE), "\t"))[-1])
+sample_sources <- gsub("\"", "", unlist(strsplit(grep("!Sample_source_name_ch1", geo_lines, value = TRUE), "\t"))[-1])
+meta_map <- data.frame(
+  FullTitle = sample_titles,
+  Source = sample_sources,
+  stringsAsFactors = FALSE
+)
+meta_map$ID <- gsub("^RNA-seq_", "", meta_map$FullTitle)
+meta_map$Group <- "Exclude"
+meta_map$Group[grepl("multiple myeloma", meta_map$Source, ignore.case = TRUE) & 
+                 !grepl("cell line", meta_map$Source, ignore.case = TRUE)] <- "MM"
+meta_map$Group[grepl("donor|CD19|Normal", meta_map$Source, ignore.case = TRUE)] <- "Normal"
+col_names <- colnames(counts_data)
+groups_vector <- c()
+for (cn in col_names) {
+  if (cn %in% meta_map$ID) {
+    groups_vector <- c(groups_vector, meta_map$Group[meta_map$ID == cn])
+  } 
+  else if (grepl(",", cn)) {
+    first_id <- strsplit(cn, ",")[[1]][1]
+    groups_vector <- c(groups_vector, meta_map$Group[meta_map$ID == first_id])
+  } else {
+    groups_vector <- c(groups_vector, "Unknown")
+  }
+}
+colData <- data.frame(
+  Group = groups_vector,
+  row.names = col_names
+)
+keep_samples <- colData$Group %in% c("MM", "Normal")
+colData <- colData[keep_samples, , drop = FALSE]
+counts_data <- counts_data[, rownames(colData)]
+colData$Group <- factor(colData$Group, levels = c("Normal", "MM"))
+dds <- DESeqDataSetFromMatrix(countData = counts_data, colData = colData, design = ~ Group)
+dds <- dds[rowSums(counts(dds) >= 10) >= 3, ]
+dds <- DESeq(dds)
+res <- results(dds, contrast = c("Group", "MM", "Normal"))
+res_df <- as.data.frame(res)
+res_df$Symbol <- mapIds(org.Hs.eg.db, keys = rownames(res_df), column = "SYMBOL", keytype = "ENSEMBL", multiVals = "first")
+res_df <- res_df[!is.na(res_df$padj), ]
+res_df <- res_df[!is.na(res_df$Symbol), ]
+res_df$change <- ifelse(res_df$padj < 0.05 & abs(res_df$log2FoldChange) > 1, 
+                        ifelse(res_df$log2FoldChange > 1, "UP", "DOWN"), "NS")
+
+
+
+
+
+# Volcano Plot
+n_up <- sum(res_df$change == "UP", na.rm = TRUE)
+n_down <- sum(res_df$change == "DOWN", na.rm = TRUE)
+p <- ggplot(res_df, aes(x = log2FoldChange, y = -log10(padj), color = change)) +
+  geom_point(alpha = 0.7, size = 1) +
+  scale_color_manual(values = c("UP" = "#df4037", "DOWN" = "#3c5da1", "NS" = "grey")) +
+  geom_vline(xintercept = c(-1, 1), lty = 2, col = "black", lwd = 0.5) +
+  geom_hline(yintercept = -log10(0.05), lty = 2, col = "black", lwd = 0.5) +
+  theme_bw() +
+  theme(text = element_text(family = "serif")) +
+  labs(title = "Volcano Plot (MM vs. Normal)") +
+  annotate("text", x = Inf, y = Inf, hjust = 1.2, vjust = 2.0,
+           label = paste0(n_down), color = "#3c5da1", size = 5, family = "serif", fontface = "bold") +
+  annotate("text", x = Inf, y = Inf, hjust = 1.2, vjust = 3.5,
+           label = paste0(n_up), color = "#df4037", size = 5, family = "serif", fontface = "bold")
+
+p <- p +
+  annotation_custom(pointsGrob(x = unit(0.91, "npc"), y = unit(0.96, "npc"),
+                               pch = 16, gp = gpar(col = "#3c5da1", cex = 0.4, alpha = 0.7))) +
+  annotation_custom(pointsGrob(x = unit(0.91, "npc"), y = unit(0.925, "npc"),
+                               pch = 16, gp = gpar(col = "#df4037", cex = 0.4, alpha = 0.7)))
+ggsave("Figure_5A.pdf", p, width = 7, height = 6)
+
+
+
+# Heatmap Plot
+vsd <- vst(dds, blind = FALSE)
+common_genes <- intersect(rownames(vsd), rownames(res_df))
+vsd_subset <- vsd[common_genes, ]
+res_subset <- res_df[common_genes, ]
+res_subset <- res_subset %>%
+  mutate(
+    abs_log2FC = abs(log2FoldChange),
+    neg_log10_padj = -log10(padj),
+    composite_score = abs_log2FC * neg_log10_padj
+  )
+top50_ids <- rownames(res_subset)[order(res_subset$neg_log10_padj, decreasing = TRUE)][1:50]
+plot_mat <- assay(vsd_subset)[top50_ids, ]
+rownames(plot_mat) <- res_subset$Symbol[match(top50_ids, rownames(res_subset))]
+res_top50 <- res_subset[top50_ids, ]
+row_anno <- data.frame(
+  Regulation = ifelse(res_top50$log2FoldChange > 0, "Up", "Down")
+)
+rownames(row_anno) <- rownames(plot_mat)
+cal_z_score <- function(x){ (x - mean(x)) / sd(x) }
+plot_mat_z <- t(apply(plot_mat, 1, cal_z_score))
+plot_mat_z[plot_mat_z > 2] <- 2
+plot_mat_z[plot_mat_z < -2] <- -2
+colData$Group <- factor(colData$Group, levels = c("MM", "Normal"))
+sample_order <- order(colData$Group)
+plot_mat_z_ordered <- plot_mat_z[, sample_order]
+annotation_col_ordered <- colData[sample_order, "Group", drop=F]
+ann_colors = list(
+  Regulation = c(Up = "#df4037", Down = "#3c5da1"),
+  Group = c(Normal = "#BEBEBE", MM = "#EEAD0E")
+)
+h <- pheatmap(plot_mat_z_ordered,
+              scale = "none",
+              cluster_rows = TRUE,
+              cluster_cols = FALSE,
+              clustering_distance_rows = "correlation",
+              annotation_col = annotation_col_ordered,
+              annotation_row = row_anno,
+              annotation_colors = ann_colors,
+              show_colnames = FALSE,
+              border_color = NA,
+              main = "Top 50 DEGs Heatmap (MM vs. Normal)",
+              fontfamily = "serif",
+              fontsize_row = 8,
+              color = colorRampPalette(c("#3c5da1", "white", "#df4037"))(100))
+ggsave("Figure_5B.pdf", h, width = 7, height = 10)
+
+
+
+
+
+# Metabolite > SNP > Gene
+sig <- read.csv("SIG_Res.csv")
+exp <- read.csv("EXP_Data.csv")
+target_ids <- unique(sig$id.exposure)
+snp_res <- exp[exp$id.exposure %in% target_ids, ] %>%
+  group_by(id.exposure) %>%
+  arrange(pval.exposure) %>%
+  mutate(
+    total_snps = n(),
+    select_n = ceiling(total_snps),
+    rank = row_number(),
+    exposure_name = sig$exposure[match(id.exposure, sig$id.exposure)]
+  ) %>%
+  filter(rank <= select_n) %>%
+  ungroup() %>%
+  dplyr::select(
+    SNP,
+    metabolite_id = id.exposure,
+    metabolite_name = exposure_name,
+    total_snps,
+    selected_snps = select_n,
+    effect_allele = effect_allele.exposure,
+    other_allele = other_allele.exposure,
+    beta = beta.exposure,
+    se = se.exposure,
+    pval = pval.exposure,
+    eaf = eaf.exposure,
+    chr = chr.exposure,
+    pos = pos.exposure,
+    rank
+  ) %>%
+  arrange(desc(total_snps), metabolite_id, rank) %>%
+  dplyr::select(-rank)
+#write.csv(snp_res, "SNP_Res.csv", row.names = FALSE)
+genomic <- read.csv("genomic_mapping2.tsv", sep = "\t", stringsAsFactors = FALSE)
+genomic <- genomic %>%
+  mutate(
+    Downstream_Gene = str_remove(`Downstream.Gene`, "\\(.*\\)"),
+    Upstream_Gene = str_remove(`Upstream.Gene`, "\\(.*\\)"),
+    all_genes = paste(`Overlapping.Genes`, Upstream_Gene, Downstream_Gene, sep = ",")
+  )
+valid_genes <- unlist(str_split(genomic$all_genes, ","))
+valid_genes <- valid_genes[valid_genes != "" & valid_genes != "None"]
+valid_genes <- unique(sort(valid_genes))
+ensg_genes <- valid_genes[str_detect(valid_genes, "^ENSG\\d+")]
+symbol_genes <- valid_genes[!str_detect(valid_genes, "^ENSG\\d+")]
+ensg_to_symbol <- mapIds(
+  org.Hs.eg.db,
+  keys = ensg_genes,
+  column = "SYMBOL",
+  keytype = "ENSEMBL",
+  multiVals = "first"
+)
+converted_symbols <- na.omit(unique(ensg_to_symbol))
+all_symbols <- unique(c(symbol_genes, converted_symbols))
+valid_genes <- all_symbols
+up_genes <- res_df %>% filter(change == "UP") %>% pull(Symbol)
+down_genes <- res_df %>% filter(change == "DOWN") %>% pull(Symbol)
+up_common <- intersect(up_genes, valid_genes)
+down_common <- intersect(down_genes, valid_genes)
+up_details <- res_df %>%
+  filter(Symbol %in% up_common) %>%
+  dplyr::select(Symbol, baseMean, log2FoldChange, pvalue, padj, change) %>%
+  arrange(padj)
+down_details <- res_df %>%
+  filter(Symbol %in% down_common) %>%
+  dplyr::select(Symbol, baseMean, log2FoldChange, pvalue, padj, change) %>%
+  arrange(padj)
+all_common <- c(up_common, down_common)
+
+
+# Venn.plot
+venn.plot <- venn.diagram(
+  x = list(
+    "MAGs" = valid_genes,
+    "DEGs" = c(up_genes, down_genes)
+  ),
+  main = "Venn Diagram of MAGs and DEGs",
+  main.cex = 1,
+  main.fontface = "bold",
+  filename = NULL,
+  fontfamily = "serif",
+  cat.pos = c(-30, 30),
+  cat.dist = c(0.04, 0.04),
+  ext.text = FALSE,
+  col = "black", fill = c("#EEAD0E", "#df4037"), alpha = 0.7,
+  cex = 1, cat.cex = 0.9
+)
+pdf("Figure_5C.pdf", width = 7, height = 4)
+grid::grid.draw(venn.plot)
+dev.off()
+
+
+
+# Overlapping Genes' GO/KEGG Analysis
+gene_map <- bitr(all_common,
+                 fromType = "SYMBOL",
+                 toType = "ENTREZID",
+                 OrgDb = org.Hs.eg.db)
+gene_ids <- gene_map$ENTREZID
+go_enrich <- enrichGO(gene          = gene_ids,
+                      OrgDb         = org.Hs.eg.db,
+                      ont           = "ALL",
+                      pAdjustMethod = "BH",
+                      pvalueCutoff  = 0.05,
+                      qvalueCutoff  = 0.2,
+                      readable      = TRUE)
+kegg_enrich <- enrichKEGG(gene         = gene_ids,
+                          organism     = 'hsa',
+                          pvalueCutoff = 1,
+                          qvalueCutoff = 1)
+go_enrich_sorted <- go_enrich
+go_enrich_sorted@result <- go_enrich@result %>%
+  arrange(p.adjust) %>%
+  mutate(Description = factor(Description, levels = rev(unique(Description))))
+write.csv(go_enrich_sorted, "GO_Res.csv", row.names = FALSE)
+p <- dotplot(go_enrich_sorted,
+             showCategory = 20,
+             font.size = 10,
+             orderBy = "p.adjust",
+             decreasing = FALSE,
+             label_format = 100,
+             title = "GO Enrichment Analysis of Overlapping Genes") +
+  theme_bw() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", family = "serif", size = 15),
+    axis.text.x = element_text(hjust = 1, family = "serif", size = 11, color = "black"),
+    axis.text.y = element_text(family = "serif", size = 11, color = "black"),
+    axis.title = element_text(family = "serif", size = 12),
+    legend.text = element_text(family = "serif", size = 12),
+    legend.title = element_text(family = "serif", size = 12),
+  )
+ggsave(filename = "Figure_6A.pdf",
+       plot = p,
+       device = "pdf",
+       width = 8,
+       height = 8,
+       units = "in")
+kegg_sig <- kegg_enrich
+kegg_sig@result <- kegg_enrich@result %>%
+  filter(pvalue < 0.05) %>%
+  arrange(pvalue) %>%
+  mutate(Description = factor(Description, levels = rev(unique(Description))))
+write.csv(kegg_sig, "KEGG_Res.csv", row.names = FALSE)
+g <- dotplot(kegg_sig,
+             showCategory = 20,
+             font.size = 10,
+             orderBy = "pvalue",
+             color = "pvalue",
+             decreasing = FALSE,
+             label_format = 100,
+             title = "KEGG Pathway Analysis of Overlapping Genes") +
+  theme_bw() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", family = "serif", size = 15),
+    axis.text.x = element_text(hjust = 1, family = "serif", size = 11, color = "black"),
+    axis.text.y = element_text(family = "serif", size = 11, color = "black"),
+    axis.title = element_text(family = "serif", size = 12),
+    legend.text = element_text(family = "serif", size = 12),
+    legend.title = element_text(family = "serif", size = 12),
+  )
+ggsave(filename = "Figure_6B.pdf",
+       plot = g,
+       device = "pdf",
+       width = 9,
+       height = 8,
+       units = "in")
+
+
+
+
+
+library(magick)
+library(ggplot2)
+library(patchwork)
+
+
+# Figure Merge
+dir_path <- "MR_Figures/"
+metabolites <- c("Glutaroyl_carnitine", "3-methyl-2-oxovalerate")
+read_fig <- function(type, metabolite) {
+  file_path <- paste0(dir_path, type, "_", metabolite, ".pdf")
+  if (!file.exists(file_path)) stop(paste("Missing:", file_path))
+  return(image_read_pdf(file_path))
+}
+row1 <- image_append(c(
+  read_fig("Scatter", metabolites[1]),
+  read_fig("Scatter", metabolites[2]),
+  read_fig("Funnel", metabolites[1]),
+  read_fig("Funnel", metabolites[2])
+))
+row2 <- image_append(c(
+  read_fig("LOO", metabolites[1]),
+  read_fig("LOO", metabolites[2])
+))
+final_figure <- image_append(c(row1, row2), stack = TRUE)
+image_write(final_figure, path = "Figure_3.pdf", format = "pdf")
+
+
+pacman::p_load(qpdf, stringr)
+folder_path <- "MR_Figures"
+output_files <- c("Figure_S1.pdf", "Figure_S2.pdf", "Figure_S3.pdf")
+pdf_types <- c("Funnel", "LOO", "Scatter")
+for (i in seq_along(pdf_types)) {
+  pdf_pattern <- sprintf("%s_.*\\.pdf$", pdf_types[i])
+  pdf_files <- list.files(folder_path, pattern = pdf_pattern, full.names = TRUE)
+  pdf_files <- sort(pdf_files)
+  qpdf::pdf_combine(input = pdf_files, 
+                    output = output_files[i])
+  cat(sprintf("Marged %d %s files to %s\n", 
+              length(pdf_files), pdf_types[i], output_files[i]))
+}
+
+
+
+read_as_plot <- function(file_path) {
+  img <- image_read_pdf(file_path)
+  p <- ggplot() +
+    annotation_raster(img, xmin = 0, xmax = 1, ymin = 0, ymax = 1) +
+    theme_void() +
+    theme(plot.margin = margin(0, 0, 0, 0, "mm"))
+  return(p)
+}
+p_a <- read_as_plot("Figure_5A.pdf")
+p_b <- read_as_plot("Figure_5B.pdf")
+p_c <- read_as_plot("Figure_5C.pdf")
+left_column <- (p_a / p_c) + 
+  plot_layout(heights = c(6, 4))
+combined_plot_5 <- (left_column | p_b) + 
+  plot_layout(widths = c(6, 6)) +
+  plot_annotation(tag_levels = list(c("A", "C", "B"))) & 
+  theme(
+    plot.tag = element_text(size = 20, face = "bold")
+  )
+ggsave(
+  "Figure_5.pdf",
+  combined_plot_5,
+  width = 14,
+  height = 10,
+  device = cairo_pdf
+)
+p_6a <- read_as_plot("Figure_6A.pdf")
+p_6b <- read_as_plot("Figure_6B.pdf")
+combined_plot_6 <- (p_6a | p_6b) + 
+  plot_layout(widths = c(8, 9)) + 
+  plot_annotation(tag_levels = 'A') & 
+  theme(
+    plot.tag = element_text(size = 20, face = "bold")
+  )
+ggsave(
+  "Figure_6.pdf",
+  combined_plot_6,
+  width = 17,
+  height = 8,
+  device = cairo_pdf
+)
